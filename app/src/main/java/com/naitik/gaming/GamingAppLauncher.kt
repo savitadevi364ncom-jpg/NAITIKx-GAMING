@@ -7,8 +7,8 @@ class GamingAppLauncher(private val context: Context) {
 
     fun launchGame(packageName: String): Boolean {
         return try {
-            val launchIntent =
-                context.packageManager.getLaunchIntentForPackage(packageName)
+            val launchIntent = context.packageManager
+                .getLaunchIntentForPackage(packageName)
 
             if (launchIntent != null) {
                 launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
