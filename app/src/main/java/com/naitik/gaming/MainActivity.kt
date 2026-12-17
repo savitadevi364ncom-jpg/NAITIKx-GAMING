@@ -174,7 +174,7 @@ class MainActivity : Activity() {
 
         val slider = SeekBar(this).apply {
             max = 255
-            progress = display.getBrightness().coerceIn(1, 255)
+            progress = 128
             progressTintList =
                 android.content.res.ColorStateList.valueOf(blue)
             thumbTintList =
@@ -207,8 +207,8 @@ class MainActivity : Activity() {
 
         addButton(root, "RESET APP BRIGHTNESS") {
             display.resetBrightness()
-            slider.progress = display.getBrightness().coerceIn(1, 255)
-            updateBrightnessText(slider.progress)
+            slider.progress = 128
+            updateBrightnessText(128)
         }
 
         addButton(root, "KEEP SCREEN ON: ON") {
