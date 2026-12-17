@@ -9,8 +9,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
-import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -63,10 +63,17 @@ class MainActivity : Activity() {
             addView(root)
         }
 
-        val logo = TextView(this).apply {
-            text = "👑"
-            textSize = 42f
-            gravity = Gravity.CENTER
+        // ORIGINAL NAITIKX BLUE CROWN LOGO
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.naitikx_main_logo)
+            layoutParams = LinearLayout.LayoutParams(
+                dp(130),
+                dp(130)
+            ).apply {
+                gravity = Gravity.CENTER
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "NaitikX Gaming Logo"
         }
 
         val title = TextView(this).apply {
