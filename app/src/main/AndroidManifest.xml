@@ -19,5 +19,9 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".FloatingPanelService"
+            android:exported="false" />
+
     </application>
 </manifest>
