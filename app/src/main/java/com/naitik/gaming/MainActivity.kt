@@ -9,17 +9,21 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
-import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.SeekBar
 
 class MainActivity : Activity() {
 
     private lateinit var statusText: TextView
     private lateinit var deviceText: TextView
     private lateinit var statsText: TextView
+    private lateinit var brightnessText: TextView
+
+    private lateinit var display: GamingDisplay
 
     private val blue = Color.rgb(0, 145, 255)
     private val dark = Color.rgb(10, 14, 27)
@@ -45,6 +49,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        display = GamingDisplay(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -83,12 +89,10 @@ class MainActivity : Activity() {
         root.addView(subtitle)
 
         addSection(root, "DEVICE INFORMATION")
-
         deviceText = createInfoCard()
         root.addView(deviceText)
 
         addSection(root, "SYSTEM MONITOR")
-
         statsText = createInfoCard()
         root.addView(statsText)
 
@@ -100,65 +104,47 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(14), dp(12), dp(14))
             background = makeBackground(
-                Color.rgb(25, 35, 55),
-                12,
-                blue
+                Color.rgb(25, 35, 55), 12, blue
             )
         }
-
         root.addView(statusText)
 
-        addButton(
-            root,
-            "REFRESH DEVICE STATUS"
-        ) {
+        addButton(root, "REFRESH DEVICE STATUS") {
             refreshInfo()
         }
 
-        addButton(
-            root,
-            "GRANT OVERLAY PERMISSION"
-        ) {
+        addButton(root, "GRANT OVERLAY PERMISSION") {
             if (!Settings.canDrawOverlays(this)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
                 )
-                startActivity(intent)
             } else {
                 updateStatus()
             }
         }
 
-        addButton(
-            root,
-            "START FLOATING PANEL"
-        ) {
+        addButton(root, "START FLOATING PANEL") {
             if (Settings.canDrawOverlays(this)) {
                 startService(
                     Intent(this, FloatingPanelService::class.java)
                 )
                 statusText.text = "Floating Panel Started"
             } else {
-                statusText.text =
-                    "Please grant overlay permission first."
+                statusText.text = "Grant overlay permission first."
             }
         }
 
-        addButton(
-            root,
-            "STOP FLOATING PANEL"
-        ) {
+        addButton(root, "STOP FLOATING PANEL") {
             stopService(
                 Intent(this, FloatingPanelService::class.java)
             )
             statusText.text = "Floating Panel Stopped"
         }
 
-        addButton(
-            root,
-            "START CROSSHAIR"
-        ) {
+        addButton(root, "START CROSSHAIR") {
             if (Settings.canDrawOverlays(this)) {
                 startService(
                     Intent(this, GamingCrosshair::class.java)
@@ -169,29 +155,79 @@ class MainActivity : Activity() {
             }
         }
 
-        addButton(
-            root,
-            "STOP CROSSHAIR"
-        ) {
+        addButton(root, "STOP CROSSHAIR") {
             stopService(
                 Intent(this, GamingCrosshair::class.java)
             )
             statusText.text = "Crosshair Stopped"
         }
 
-        addButton(
-            root,
-            "DISPLAY SETTINGS"
-        ) {
+        addSection(root, "DISPLAY CONTROLS")
+
+        brightnessText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(white)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(12), dp(10), dp(8))
+        }
+        root.addView(brightnessText)
+
+        val slider = SeekBar(this).apply {
+            max = 255
+            progress = display.getBrightness().coerceIn(1, 255)
+            progressTintList =
+                android.content.res.ColorStateList.valueOf(blue)
+            thumbTintList =
+                android.content.res.ColorStateList.valueOf(blue)
+        }
+        root.addView(slider)
+
+        updateBrightnessText(slider.progress)
+
+        slider.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    if (fromUser) {
+                        val value = progress.coerceAtLeast(1)
+                        display.setBrightness(value)
+                        updateBrightnessText(value)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            }
+        )
+
+        addButton(root, "RESET APP BRIGHTNESS") {
+            display.resetBrightness()
+            slider.progress = display.getBrightness().coerceIn(1, 255)
+            updateBrightnessText(slider.progress)
+        }
+
+        addButton(root, "KEEP SCREEN ON: ON") {
+            display.keepScreenOn(true)
+            statusText.text = "SCREEN WILL STAY ON"
+        }
+
+        addButton(root, "KEEP SCREEN ON: OFF") {
+            display.keepScreenOn(false)
+            statusText.text = "SCREEN SLEEP ALLOWED"
+        }
+
+        addButton(root, "DISPLAY SETTINGS") {
             startActivity(
                 Intent(Settings.ACTION_DISPLAY_SETTINGS)
             )
         }
 
-        addButton(
-            root,
-            "TOUCH SETTINGS"
-        ) {
+        addButton(root, "TOUCH SETTINGS") {
             GamingTouchSettings(this).openDeveloperSettings()
         }
 
@@ -201,10 +237,12 @@ class MainActivity : Activity() {
         refreshInfo()
     }
 
-    private fun addSection(
-        root: LinearLayout,
-        text: String
-    ) {
+    private fun updateBrightnessText(value: Int) {
+        val percent = (value * 100) / 255
+        brightnessText.text = "APP BRIGHTNESS: $percent%"
+    }
+
+    private fun addSection(root: LinearLayout, text: String) {
         val heading = TextView(this).apply {
             this.text = text
             textSize = 14f
@@ -212,7 +250,6 @@ class MainActivity : Activity() {
             setTypeface(null, Typeface.BOLD)
             setPadding(0, dp(24), 0, dp(10))
         }
-
         root.addView(heading)
     }
 
@@ -222,9 +259,7 @@ class MainActivity : Activity() {
             setTextColor(white)
             setPadding(dp(16), dp(16), dp(16), dp(16))
             background = makeBackground(
-                Color.rgb(23, 30, 48),
-                15,
-                blue
+                Color.rgb(23, 30, 48), 15, blue
             )
         }
     }
@@ -240,8 +275,7 @@ class MainActivity : Activity() {
             setTextColor(white)
             isAllCaps = false
             background = makeBackground(
-                Color.rgb(0, 105, 210),
-                12
+                Color.rgb(0, 105, 210), 12
             )
             setOnClickListener { action() }
         }
@@ -252,7 +286,6 @@ class MainActivity : Activity() {
         ).apply {
             topMargin = dp(10)
         }
-
         root.addView(button, params)
     }
 
@@ -268,7 +301,6 @@ class MainActivity : Activity() {
     }
 
     private fun refreshInfo() {
-
         val device = GamingDeviceInfo().getDeviceDetails()
 
         deviceText.text =
@@ -286,10 +318,7 @@ class MainActivity : Activity() {
         statsText.append(
             "\nRAM USED: ${stats.usedRamMb} MB / ${stats.totalRamMb} MB"
         )
-
-        statsText.append(
-            "\nNETWORK: ${network.connectionType}"
-        )
+        statsText.append("\nNETWORK: ${network.connectionType}")
     }
 
     override fun onResume() {
