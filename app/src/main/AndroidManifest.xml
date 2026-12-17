@@ -23,5 +23,9 @@
             android:name=".FloatingPanelService"
             android:exported="false" />
 
+        <service
+            android:name=".GamingCrosshair"
+            android:exported="false" />
+
     </application>
 </manifest>
