@@ -1,17 +1,24 @@
+
 package com.naitik.gaming
 
 import android.content.Context
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.app.NotificationManager
 import android.provider.Settings
 
 class GamingDND(private val context: Context) {
 
     fun openDNDSettings() {
-        val intent = Intent(Settings.ACTION_ZEN_MODE_SETTINGS).apply {
+        val intent = Intent("android.settings.ZEN_MODE_SETTINGS").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
+
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            openDNDPermissionSettings()
+        }
     }
 
     fun hasDNDPermission(): Boolean {
@@ -28,6 +35,7 @@ class GamingDND(private val context: Context) {
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+
         context.startActivity(intent)
     }
 }
