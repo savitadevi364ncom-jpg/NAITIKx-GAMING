@@ -27,5 +27,9 @@
             android:name=".GamingCrosshair"
             android:exported="false" />
 
+        <service
+            android:name=".GamingTimerOverlay"
+            android:exported="false" />
+
     </application>
 </manifest>
