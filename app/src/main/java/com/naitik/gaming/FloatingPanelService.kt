@@ -1,18 +1,34 @@
 package com.naitik.gaming
 
+import android.app.ActivityManager
 import android.app.Service
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.BatteryManager
+import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 import kotlin.math.abs
 
 class FloatingPanelService : Service() {
@@ -21,50 +37,52 @@ class FloatingPanelService : Service() {
 
     private var floatingView: TextView? = null
     private var menuView: LinearLayout? = null
+    private var telemetryView: TextView? = null
     private lateinit var bubbleParams: WindowManager.LayoutParams
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var telemetryJob: Job? = null
 
     private var timerRunning = false
     private var crosshairRunning = false
+    private var shizukuEnabled = false
 
     private val blue = Color.rgb(0, 145, 255)
     private val dark = Color.rgb(12, 16, 29)
     private val gold = Color.rgb(255, 190, 55)
+    private val cardBg = Color.rgb(27, 35, 55)
 
     override fun onCreate() {
         super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
-        windowManager =
-            getSystemService(WINDOW_SERVICE) as WindowManager
-
-        createFloatingButton()
+        if (Settings.canDrawOverlays(this)) {
+            createFloatingButton()
+        }
     }
 
-    private fun dp(value: Int): Int {
-        return (value * resources.displayMetrics.density).toInt()
-    }
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 
     private fun background(
         color: Int,
         radius: Int,
         strokeColor: Int = Color.TRANSPARENT
-    ): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = dp(radius).toFloat()
-            if (strokeColor != Color.TRANSPARENT) {
-                setStroke(dp(1), strokeColor)
-            }
+    ): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+        if (strokeColor != Color.TRANSPARENT) {
+            setStroke(dp(1), strokeColor)
         }
     }
 
     private fun createFloatingButton() {
-
         val button = TextView(this).apply {
             text = "NX"
             textSize = 22f
             setTextColor(gold)
             gravity = Gravity.CENTER
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             background = background(dark, 50, gold)
             elevation = dp(8).toFloat()
         }
@@ -87,9 +105,7 @@ class FloatingPanelService : Service() {
         var touchY = 0f
 
         button.setOnTouchListener { view, event ->
-
             when (event.action) {
-
                 MotionEvent.ACTION_DOWN -> {
                     startX = bubbleParams.x
                     startY = bubbleParams.y
@@ -99,24 +115,17 @@ class FloatingPanelService : Service() {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    bubbleParams.x =
-                        startX + (event.rawX - touchX).toInt()
-
-                    bubbleParams.y =
-                        startY + (event.rawY - touchY).toInt()
-
-                    windowManager.updateViewLayout(
-                        view,
-                        bubbleParams
-                    )
+                    bubbleParams.x = startX + (event.rawX - touchX).toInt()
+                    bubbleParams.y = startY + (event.rawY - touchY).toInt()
+                    if (view.isAttachedToWindow) {
+                        windowManager.updateViewLayout(view, bubbleParams)
+                    }
                     true
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    val moved =
-                        abs(event.rawX - touchX) > dp(8) ||
+                    val moved = abs(event.rawX - touchX) > dp(8) ||
                         abs(event.rawY - touchY) > dp(8)
-
                     if (!moved) toggleMenu()
                     true
                 }
@@ -130,14 +139,14 @@ class FloatingPanelService : Service() {
     }
 
     private fun toggleMenu() {
-        if (menuView != null) {
-            closeMenu()
-        } else {
-            showMenu()
-        }
+        if (menuView != null) closeMenu() else showMenu()
     }
 
     private fun closeMenu() {
+        telemetryJob?.cancel()
+        telemetryJob = null
+        telemetryView = null
+
         menuView?.let {
             if (it.isAttachedToWindow) {
                 windowManager.removeView(it)
@@ -147,6 +156,7 @@ class FloatingPanelService : Service() {
     }
 
     private fun showMenu() {
+        if (!Settings.canDrawOverlays(this)) return
 
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -156,51 +166,80 @@ class FloatingPanelService : Service() {
         }
 
         val heading = TextView(this).apply {
-            text = "👑 NAITIKX GAMING"
+            text = "👑 NAITIKX LAUNCHER"
             textSize = 19f
             setTextColor(gold)
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(16))
+            setPadding(0, dp(8), 0, dp(10))
+        }
+        menu.addView(heading)
+
+        val telemetryBox = TextView(this).apply {
+            text = "Telemetry: loading..."
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = background(cardBg, 12, gold)
+        }
+        menu.addView(
+            telemetryBox,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        )
+        telemetryView = telemetryBox
+
+        addMenuButton(menu, "⚡  Launch Free Fire MAX") {
+            closeMenu()
+            launchPackage("com.dts.freefiremax")
         }
 
-        menu.addView(heading)
+        addMenuButton(menu, "🧱  Launch Minecraft") {
+            closeMenu()
+            launchPackage("com.mojang.minecraftpe")
+        }
+
+        addMenuButton(
+            menu,
+            if (shizukuEnabled) "🛡  Shizuku Mode: ON" else "🛡  Shizuku Mode: OFF"
+        ) {
+            shizukuEnabled = !shizukuEnabled
+            closeMenu()
+            showMenu()
+        }
 
         addMenuButton(menu, "🎮  Gaming Dashboard") {
             closeMenu()
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
         }
 
-        addMenuButton(menu, "⏱  Gaming Timer") {
+        addMenuButton(menu, if (timerRunning) "⏱  Stop Gaming Timer" else "⏱  Gaming Timer") {
+            val intent = Intent(this, GamingTimerOverlay::class.java)
             if (!timerRunning) {
-                startService(
-                    Intent(this, GamingTimerOverlay::class.java)
-                )
+                startService(intent)
                 timerRunning = true
             } else {
-                stopService(
-                    Intent(this, GamingTimerOverlay::class.java)
-                )
+                stopService(intent)
                 timerRunning = false
             }
             closeMenu()
         }
 
-        addMenuButton(menu, "🎯  Crosshair ON / OFF") {
+        addMenuButton(menu, if (crosshairRunning) "🎯  Crosshair: ON" else "🎯  Crosshair: OFF") {
+            val intent = Intent(this, GamingCrosshair::class.java)
             if (!crosshairRunning) {
                 if (Settings.canDrawOverlays(this)) {
-                    startService(
-                        Intent(this, GamingCrosshair::class.java)
-                    )
+                    startService(intent)
                     crosshairRunning = true
                 }
             } else {
-                stopService(
-                    Intent(this, GamingCrosshair::class.java)
-                )
+                stopService(intent)
                 crosshairRunning = false
             }
             closeMenu()
@@ -213,14 +252,12 @@ class FloatingPanelService : Service() {
 
         addMenuButton(menu, "🖥  Display Settings") {
             closeMenu()
-            try {
+            runCatching {
                 startActivity(
                     Intent(Settings.ACTION_DISPLAY_SETTINGS).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                 )
-            } catch (_: Exception) {
-                // Display settings unavailable on this device.
             }
         }
 
@@ -234,7 +271,7 @@ class FloatingPanelService : Service() {
         }
 
         val params = WindowManager.LayoutParams(
-            dp(285),
+            dp(295),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -245,47 +282,88 @@ class FloatingPanelService : Service() {
 
         menuView = menu
         windowManager.addView(menu, params)
+        startTelemetryLoop()
     }
 
-    private fun addMenuButton(
-        menu: LinearLayout,
-        label: String,
-        action: () -> Unit
-    ) {
+    private fun startTelemetryLoop() {
+        telemetryJob?.cancel()
+        telemetryJob = serviceScope.launch {
+            val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+            val displayHz = windowManager.defaultDisplay?.refreshRate?.toInt() ?: 60
+
+            while (isActive) {
+                val summary = withContext(Dispatchers.IO) {
+                    val mem = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
+                    val usedMb = (mem.totalMem - mem.availMem) / (1024 * 1024)
+                    val totalMb = mem.totalMem / (1024 * 1024)
+
+                    val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    val tempC = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
+
+                    val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        powerManager.currentThermalStatus
+                    } else {
+                        -1
+                    }
+
+                    val pingMs = measurePingMs("1.1.1.1", 443, 1000)
+                    val modeLabel = if (shizukuEnabled) "Shizuku (fallback)" else "Standard"
+
+                    "Mode: $modeLabel | Hz: ${displayHz}Hz\n" +
+                        "RAM: ${usedMb}/${totalMb} MB | Temp: ${tempC}°C\n" +
+                        "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}"
+                }
+                telemetryView?.text = summary
+                delay(1500L)
+            }
+        }
+    }
+
+    private fun measurePingMs(host: String, port: Int, timeoutMs: Int): Long? = runCatching {
+        val start = System.nanoTime()
+        Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+        (System.nanoTime() - start) / 1_000_000
+    }.getOrNull()
+
+    private fun launchPackage(packageName: String) {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launchIntent)
+        }
+    }
+
+    private fun addMenuButton(menu: LinearLayout, label: String, action: () -> Unit) {
         val button = TextView(this).apply {
             text = label
             textSize = 15f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(14), dp(10), dp(14))
-            background = background(
-                Color.rgb(27, 35, 55),
-                12,
-                blue
-            )
+            background = background(cardBg, 12, blue)
             isClickable = true
             setOnClickListener { action() }
         }
 
-        val params = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            bottomMargin = dp(9)
-        }
-
-        menu.addView(button, params)
+        menu.addView(
+            button,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(9) }
+        )
     }
 
     override fun onDestroy() {
         closeMenu()
+        serviceScope.cancel()
 
         floatingView?.let {
             if (it.isAttachedToWindow) {
                 windowManager.removeView(it)
             }
         }
-
         floatingView = null
         super.onDestroy()
     }
