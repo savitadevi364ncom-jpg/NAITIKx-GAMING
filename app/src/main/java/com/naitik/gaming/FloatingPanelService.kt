@@ -28,559 +28,456 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import rikka.shizuku.Shizuku
 
 class FloatingPanelService : Service() {
 
-    private lateinit var windowManager: WindowManager
+    private lateinit var wm: WindowManager
+    private val ioPool = Executors.newSingleThreadExecutor()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val pollActive = AtomicBoolean(false)
 
-    private var floatingView: TextView? = null
-    private var menuView: LinearLayout? = null
-    private var telemetryView: TextView? = null
-    private var shizukuButtonView: TextView? = null
-    private var rootButtonView: TextView? = null
-    private lateinit var bubbleParams: WindowManager.LayoutParams
+    private var bubbleView: TextView? = null
+    private var panelView: LinearLayout? = null
+    private var statsView: TextView? = null
+    private var shizukuChip: TextView? = null
+    private var rootChip: TextView? = null
+    private lateinit var bubbleLayoutParams: WindowManager.LayoutParams
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val telemetryActive = AtomicBoolean(false)
+    private var timerActive = false
+    private var crosshairActive = false
+    private var shizukuModeOn = false
+    private var rootModeOn = false
+    private var rootStateText = "Root: UNCHECKED"
 
-    private var timerRunning = false
-    private var crosshairRunning = false
-    private var shizukuEnabled = false
-    private var shizukuBinderReady = false
-    private var rootEnabled = false
-    private var rootStatusLabel = "Root: UNCHECKED"
+    private val shizukuPermRequestId = 2048
 
-    private val shizukuRequestCode = 1001
+    private val onBinderUp = Shizuku.OnBinderReceivedListener {
+        uiHandler.post { refreshShizukuBinding(announce = false) }
+    }
 
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        shizukuBinderReady = true
-        mainHandler.post {
-            syncShizukuState(showToast = false)
+    private val onBinderDown = Shizuku.OnBinderDeadListener {
+        shizukuModeOn = false
+        uiHandler.post {
+            updateModeChips()
+            toast("Shizuku binder disconnected")
         }
     }
 
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        shizukuBinderReady = false
-        shizukuEnabled = false
-        mainHandler.post {
-            refreshModeButtons()
-            Toast.makeText(this, "Shizuku service stop ho gayi.", Toast.LENGTH_SHORT).show()
+    private val onPermResult = Shizuku.OnRequestPermissionResultListener { code, grant ->
+        if (code != shizukuPermRequestId) return@OnRequestPermissionResultListener
+        val granted = grant == PackageManager.PERMISSION_GRANTED
+        shizukuModeOn = granted
+        if (granted) rootModeOn = false
+        uiHandler.post {
+            updateModeChips()
+            toast(if (granted) "Shizuku permission granted" else "Shizuku permission denied")
         }
     }
 
-    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == shizukuRequestCode) {
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                shizukuEnabled = true
-                rootEnabled = false
-                refreshModeButtons()
-                Toast.makeText(this, "Shizuku permission granted! Mode ON.", Toast.LENGTH_SHORT).show()
-            } else {
-                shizukuEnabled = false
-                refreshModeButtons()
-                Toast.makeText(this, "Shizuku permission denied.", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private val blue = Color.rgb(0, 145, 255)
-    private val dark = Color.rgb(12, 16, 29)
-    private val gold = Color.rgb(255, 190, 55)
-    private val cardBg = Color.rgb(27, 35, 55)
+    private val accentCyan = Color.rgb(0, 188, 212)
+    private val obsidian = Color.rgb(10, 13, 22)
+    private val amber = Color.rgb(255, 179, 0)
+    private val slate = Color.rgb(24, 31, 46)
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-
-        registerShizukuListeners()
-        syncShizukuState(showToast = false)
-
-        if (Settings.canDrawOverlays(this)) {
-            createFloatingButton()
-        }
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        bindShizukuEvents()
+        refreshShizukuBinding(announce = false)
+        if (Settings.canDrawOverlays(this)) mountBubble()
     }
 
-    private fun registerShizukuListeners() {
+    private fun bindShizukuEvents() {
         runCatching {
-            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-            Shizuku.addBinderDeadListener(binderDeadListener)
-            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            Shizuku.addBinderReceivedListenerSticky(onBinderUp)
+            Shizuku.addBinderDeadListener(onBinderDown)
+            Shizuku.addRequestPermissionResultListener(onPermResult)
         }
     }
 
-    private fun unregisterShizukuListeners() {
+    private fun unbindShizukuEvents() {
         runCatching {
-            Shizuku.removeBinderReceivedListener(binderReceivedListener)
-            Shizuku.removeBinderDeadListener(binderDeadListener)
-            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+            Shizuku.removeBinderReceivedListener(onBinderUp)
+            Shizuku.removeBinderDeadListener(onBinderDown)
+            Shizuku.removeRequestPermissionResultListener(onPermResult)
         }
     }
 
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
+    private fun px(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
 
-    private fun background(
-        color: Int,
-        radius: Int,
-        strokeColor: Int = Color.TRANSPARENT
-    ): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radius).toFloat()
-        if (strokeColor != Color.TRANSPARENT) {
-            setStroke(dp(1), strokeColor)
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun cardDrawable(fill: Int, radiusDp: Int, border: Int = Color.TRANSPARENT): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = px(radiusDp).toFloat()
+            if (border != Color.TRANSPARENT) setStroke(px(1), border)
         }
-    }
 
-    private fun createFloatingButton() {
-        val button = TextView(this).apply {
+    private fun mountBubble() {
+        val view = TextView(this).apply {
             text = "NX"
-            textSize = 22f
-            setTextColor(gold)
+            textSize = 20f
+            setTextColor(amber)
             gravity = Gravity.CENTER
-            setTypeface(null, Typeface.BOLD)
-            background = background(dark, 50, gold)
-            elevation = dp(8).toFloat()
+            typeface = Typeface.DEFAULT_BOLD
+            background = cardDrawable(obsidian, 48, amber)
+            elevation = px(8).toFloat()
         }
 
-        bubbleParams = WindowManager.LayoutParams(
-            dp(62),
-            dp(62),
+        bubbleLayoutParams = WindowManager.LayoutParams(
+            px(60),
+            px(60),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(20)
-            y = dp(250)
+            x = px(16)
+            y = px(220)
         }
 
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
+        var originX = 0
+        var originY = 0
+        var downX = 0f
+        var downY = 0f
 
-        button.setOnTouchListener { view, event ->
-            when (event.action) {
+        view.setOnTouchListener { target, ev ->
+            when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = bubbleParams.x
-                    startY = bubbleParams.y
-                    touchX = event.rawX
-                    touchY = event.rawY
+                    originX = bubbleLayoutParams.x
+                    originY = bubbleLayoutParams.y
+                    downX = ev.rawX
+                    downY = ev.rawY
                     true
                 }
-
                 MotionEvent.ACTION_MOVE -> {
-                    bubbleParams.x = startX + (event.rawX - touchX).toInt()
-                    bubbleParams.y = startY + (event.rawY - touchY).toInt()
-                    if (view.isAttachedToWindow) {
-                        windowManager.updateViewLayout(view, bubbleParams)
-                    }
+                    bubbleLayoutParams.x = originX + (ev.rawX - downX).toInt()
+                    bubbleLayoutParams.y = originY + (ev.rawY - downY).toInt()
+                    if (target.isAttachedToWindow) wm.updateViewLayout(target, bubbleLayoutParams)
                     true
                 }
-
                 MotionEvent.ACTION_UP -> {
-                    val moved = abs(event.rawX - touchX) > dp(8) ||
-                        abs(event.rawY - touchY) > dp(8)
-                    if (!moved) toggleMenu()
+                    val dragged = abs(ev.rawX - downX) > px(8) || abs(ev.rawY - downY) > px(8)
+                    if (!dragged) togglePanel()
                     true
                 }
-
                 else -> true
             }
         }
 
-        floatingView = button
-        windowManager.addView(button, bubbleParams)
+        bubbleView = view
+        wm.addView(view, bubbleLayoutParams)
     }
 
-    private fun toggleMenu() {
-        if (menuView != null) closeMenu() else showMenu()
+    private fun togglePanel() {
+        if (panelView != null) dismissPanel() else openPanel()
     }
 
-    private fun closeMenu() {
-        stopTelemetryLoop()
-        telemetryView = null
-        shizukuButtonView = null
-        rootButtonView = null
-
-        menuView?.let {
-            if (it.isAttachedToWindow) {
-                windowManager.removeView(it)
-            }
-        }
-        menuView = null
+    private fun dismissPanel() {
+        pollActive.set(false)
+        uiHandler.removeCallbacksAndMessages(null)
+        statsView = null
+        shizukuChip = null
+        rootChip = null
+        panelView?.let { if (it.isAttachedToWindow) wm.removeView(it) }
+        panelView = null
     }
 
-    private fun showMenu() {
+    private fun openPanel() {
         if (!Settings.canDrawOverlays(this)) return
-        if (menuView != null) closeMenu()
+        dismissPanel()
 
-        val menu = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(14))
-            background = background(dark, 22, blue)
-            elevation = dp(12).toFloat()
+            setPadding(px(16), px(16), px(16), px(12))
+            background = cardDrawable(obsidian, 20, accentCyan)
+            elevation = px(12).toFloat()
         }
 
-        val heading = TextView(this).apply {
-            text = "👑 NAITIKX LAUNCHER"
-            textSize = 19f
-            setTextColor(gold)
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        menu.addView(heading)
+        root.addView(
+            TextView(this).apply {
+                text = "NAITIKx OVERLAY"
+                textSize = 18f
+                setTextColor(amber)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(0, px(2), 0, px(10))
+            }
+        )
 
-        val telemetryBox = TextView(this).apply {
-            text = "Telemetry: loading..."
+        val meter = TextView(this).apply {
+            text = "Collecting telemetry..."
             textSize = 12f
             setTextColor(Color.LTGRAY)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = background(cardBg, 12, gold)
+            setPadding(px(12), px(10), px(12), px(10))
+            background = cardDrawable(slate, 12, amber)
         }
-        menu.addView(
-            telemetryBox,
+        root.addView(
+            meter,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = px(10) }
         )
-        telemetryView = telemetryBox
+        statsView = meter
 
-        val scrollContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        addMenuButton(scrollContainer, "⚡  Launch Free Fire MAX") {
-            closeMenu()
-            launchPackage("com.dts.freefiremax")
-        }
-
-        addMenuButton(scrollContainer, "🧱  Launch Minecraft") {
-            closeMenu()
-            launchPackage("com.mojang.minecraftpe")
-        }
-
-        rootButtonView = addMenuButton(scrollContainer, rootButtonLabel()) {
-            toggleRootMode()
-        }
-
-        shizukuButtonView = addMenuButton(scrollContainer, shizukuButtonLabel()) {
-            toggleShizukuMode()
-        }
-
-        addMenuButton(scrollContainer, "🎮  Gaming Dashboard") {
-            closeMenu()
-            startActivity(
-                Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val actions = listOf(
+            "Launch Free Fire MAX" to { dismissPanel(); launchGame("com.dts.freefiremax") },
+            "Launch Minecraft" to { dismissPanel(); launchGame("com.mojang.minecraftpe") },
+            "Gaming Dashboard" to {
+                dismissPanel()
+                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            },
+            (if (timerActive) "Stop Gaming Timer" else "Start Gaming Timer") to {
+                val svc = Intent(this, GamingTimerOverlay::class.java)
+                if (timerActive) stopService(svc) else startService(svc)
+                timerActive = !timerActive
+                dismissPanel()
+            },
+            (if (crosshairActive) "Crosshair: ON" else "Crosshair: OFF") to {
+                val svc = Intent(this, GamingCrosshair::class.java)
+                if (!crosshairActive && Settings.canDrawOverlays(this)) {
+                    startService(svc)
+                    crosshairActive = true
+                } else {
+                    stopService(svc)
+                    crosshairActive = false
                 }
-            )
-        }
-
-        addMenuButton(scrollContainer, if (timerRunning) "⏱  Stop Gaming Timer" else "⏱  Gaming Timer") {
-            val intent = Intent(this, GamingTimerOverlay::class.java)
-            if (!timerRunning) {
-                startService(intent)
-                timerRunning = true
-            } else {
-                stopService(intent)
-                timerRunning = false
-            }
-            closeMenu()
-        }
-
-        addMenuButton(scrollContainer, if (crosshairRunning) "🎯  Crosshair: ON" else "🎯  Crosshair: OFF") {
-            val intent = Intent(this, GamingCrosshair::class.java)
-            if (!crosshairRunning) {
-                if (Settings.canDrawOverlays(this)) {
-                    startService(intent)
-                    crosshairRunning = true
+                dismissPanel()
+            },
+            "Touch Settings" to { dismissPanel(); GamingTouchSettings(this).openDeveloperSettings() },
+            "Display Settings" to {
+                dismissPanel()
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
-            } else {
-                stopService(intent)
-                crosshairRunning = false
-            }
-            closeMenu()
-        }
-
-        addMenuButton(scrollContainer, "👆  Touch Settings") {
-            closeMenu()
-            GamingTouchSettings(this).openDeveloperSettings()
-        }
-
-        addMenuButton(scrollContainer, "🖥  Display Settings") {
-            closeMenu()
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_DISPLAY_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                )
-            }
-        }
-
-        addMenuButton(scrollContainer, "🔕  Do Not Disturb") {
-            closeMenu()
-            GamingDND(this).openDNDSettings()
-        }
-
-        val scrollView = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
-            addView(scrollContainer)
-        }
-
-        val maxScrollHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
-        menu.addView(
-            scrollView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                maxScrollHeight
-            ).apply { bottomMargin = dp(10) }
+            },
+            "Do Not Disturb" to { dismissPanel(); GamingDND(this).openDNDSettings() }
         )
 
-        addMenuButton(menu, "✕  Close Menu") {
-            closeMenu()
-        }
+        rootChip = addActionRow(list, rootChipText()) { toggleRoot() }
+        shizukuChip = addActionRow(list, shizukuChipText()) { toggleShizuku() }
+        actions.forEach { (label, fn) -> addActionRow(list, label, fn) }
+
+        val capHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+        root.addView(
+            ScrollView(this).apply {
+                isVerticalScrollBarEnabled = true
+                addView(list)
+            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, capHeight)
+                .apply { bottomMargin = px(10) }
+        )
+
+        addActionRow(root, "Close") { dismissPanel() }
 
         val params = WindowManager.LayoutParams(
-            dp(295),
+            px(292),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-        }
+        ).apply { gravity = Gravity.CENTER }
 
-        menuView = menu
-        windowManager.addView(menu, params)
-        startTelemetryLoop()
+        panelView = root
+        wm.addView(root, params)
+        startPolling()
     }
 
-    private fun rootButtonLabel(): String =
-        if (rootEnabled) "🔓  Root Mode: ON" else "🔒  Root Mode: OFF"
+    private fun rootChipText() = if (rootModeOn) "Root: ON" else "Root: OFF"
 
-    private fun shizukuButtonLabel(): String = when {
-        shizukuEnabled -> "🛡  Shizuku Mode: ON"
-        isShizukuBinderReady() -> "🛡  Shizuku: Ready (OFF)"
-        else -> "🛡  Shizuku: No Binder"
+    private fun shizukuChipText() = when {
+        shizukuModeOn -> "Shizuku: ON"
+        binderAlive() -> "Shizuku: READY"
+        else -> "Shizuku: OFFLINE"
     }
 
-    private fun refreshModeButtons() {
-        rootButtonView?.text = rootButtonLabel()
-        shizukuButtonView?.text = shizukuButtonLabel()
+    private fun updateModeChips() {
+        rootChip?.text = rootChipText()
+        shizukuChip?.text = shizukuChipText()
     }
 
-    private fun isShizukuBinderReady(): Boolean = runCatching {
-        Shizuku.pingBinder()
-    }.getOrDefault(false)
+    private fun binderAlive(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
 
-    private fun hasShizukuPermission(): Boolean = runCatching {
+    private fun shizukuGranted(): Boolean = runCatching {
         if (Shizuku.isPreV11()) true
         else Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     }.getOrDefault(false)
 
-    private fun syncShizukuState(showToast: Boolean) {
-        shizukuBinderReady = isShizukuBinderReady()
-        if (!shizukuBinderReady) {
-            shizukuEnabled = false
+    private fun refreshShizukuBinding(announce: Boolean) {
+        if (!binderAlive()) shizukuModeOn = false
+        updateModeChips()
+        if (announce && binderAlive()) toast("Shizuku binder active")
+    }
+
+    private fun toggleShizuku() {
+        if (shizukuModeOn) {
+            shizukuModeOn = false
+            updateModeChips()
+            toast("Shizuku mode off")
+            return
         }
-        refreshModeButtons()
-        if (showToast && shizukuBinderReady) {
-            Toast.makeText(this, "Shizuku binder connected!", Toast.LENGTH_SHORT).show()
+        if (!binderAlive()) {
+            shizukuModeOn = false
+            updateModeChips()
+            toast("Start Shizuku first")
+            return
+        }
+        if (!shizukuGranted()) {
+            runCatching { Shizuku.requestPermission(shizukuPermRequestId) }
+            return
+        }
+        shizukuModeOn = true
+        rootModeOn = false
+        updateModeChips()
+        ioPool.execute {
+            val user = execShizuku("cmd activity get-current-user")
+            if (user != null) uiHandler.post { toast("Shizuku user: $user") }
         }
     }
 
-    private fun toggleShizukuMode() {
-        if (shizukuEnabled) {
-            shizukuEnabled = false
-            refreshModeButtons()
-            Toast.makeText(this, "Shizuku Mode OFF", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        if (!isShizukuBinderReady()) {
-            shizukuEnabled = false
-            refreshModeButtons()
-            Toast.makeText(
-                this,
-                "Shizuku app/service running nahi hai. Wireless ADB se start karo.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        if (!hasShizukuPermission()) {
-            runCatching {
-                Shizuku.requestPermission(shizukuRequestCode)
-            }.onFailure {
-                Toast.makeText(this, "Shizuku permission prompt open nahi ho saka.", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
-
-        shizukuEnabled = true
-        rootEnabled = false
-        refreshModeButtons()
-        applyShizukuGamingCheck()
-        Toast.makeText(this, "Shizuku Mode ON (ADB ready)", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun applyShizukuGamingCheck() {
-        Thread {
-            val output = runShizukuShell("cmd activity get-current-user || dumpsys activity activities | head -n 1")
-            mainHandler.post {
-                if (output != null) {
-                    Toast.makeText(this, "Shizuku ADB OK: ${output.take(40)}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }.start()
-    }
-
-    private fun runShizukuShell(command: String): String? {
-        if (!shizukuEnabled || !isShizukuBinderReady() || !hasShizukuPermission()) return null
+    private fun execShizuku(cmd: String): String? {
+        if (!shizukuModeOn || !binderAlive() || !shizukuGranted()) return null
         return runCatching {
-            val method = Shizuku::class.java.getDeclaredMethod(
+            val m = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
                 Array<String>::class.java,
                 Array<String>::class.java,
                 String::class.java
-            )
-            method.isAccessible = true
+            ).apply { isAccessible = true }
             @Suppress("UNCHECKED_CAST")
-            val process = method.invoke(
-                null,
-                arrayOf("sh", "-c", command),
-                null,
-                null
-            ) as Process
-            val text = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
-            val code = process.waitFor()
-            if (code == 0) text.trim() else null
+            val proc = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+            if (proc.waitFor() == 0) out.trim() else null
         }.getOrNull()
     }
 
-    private fun toggleRootMode() {
-        if (rootEnabled) {
-            rootEnabled = false
-            rootStatusLabel = "Root: OFF"
-            refreshModeButtons()
-            Toast.makeText(this, "Root Mode OFF", Toast.LENGTH_SHORT).show()
+    private fun toggleRoot() {
+        if (rootModeOn) {
+            rootModeOn = false
+            rootStateText = "Root: OFF"
+            updateModeChips()
+            toast("Root mode off")
             return
         }
-
-        Toast.makeText(this, "Checking su root access...", Toast.LENGTH_SHORT).show()
-
-        Thread {
-            val result = runRootCommand("id")
-            val hasRoot = result?.contains("uid=0") == true
-
-            mainHandler.post {
-                if (hasRoot) {
-                    rootEnabled = true
-                    shizukuEnabled = false
-                    rootStatusLabel = "Root: GRANTED"
-                    Toast.makeText(this, "Root access granted (uid=0)", Toast.LENGTH_SHORT).show()
-                } else {
-                    rootEnabled = false
-                    rootStatusLabel = "Root: DENIED/NONE"
-                    Toast.makeText(
-                        this,
-                        "Phone rooted nahi hai ya Magisk/KernelSU ne deny kiya.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-                refreshModeButtons()
+        ioPool.execute {
+            val ok = execRoot("id")?.contains("uid=0") == true
+            uiHandler.post {
+                rootModeOn = ok
+                if (ok) shizukuModeOn = false
+                rootStateText = if (ok) "Root: GRANTED" else "Root: DENIED"
+                updateModeChips()
+                toast(rootStateText)
             }
-        }.start()
+        }
     }
 
-    private fun runRootCommand(command: String): String? = runCatching {
-        val process = ProcessBuilder("su", "-c", command)
-            .redirectErrorStream(true)
-            .start()
-        val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
-        val exitCode = process.waitFor()
-        if (exitCode == 0) output.trim() else null
+    private fun execRoot(cmd: String): String? = runCatching {
+        val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+        if (proc.waitFor() == 0) out.trim() else null
     }.getOrNull()
 
-    private fun startTelemetryLoop() {
-        stopTelemetryLoop()
-        telemetryActive.set(true)
-
-        Thread {
-            val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
-            val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+    private fun startPolling() {
+        pollActive.set(true)
+        ioPool.execute {
+            val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
-            val displayHz = windowManager.defaultDisplay?.refreshRate?.toInt() ?: 60
+            val hz = wm.defaultDisplay?.refreshRate?.toInt() ?: 60
 
-            while (telemetryActive.get()) {
-                val mem = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
+            while (pollActive.get()) {
+                val mem = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
                 val usedMb = (mem.totalMem - mem.availMem) / (1024 * 1024)
                 val totalMb = mem.totalMem / (1024 * 1024)
-
-                val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                val tempC = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
-
-                val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    powerManager.currentThermalStatus
-                } else {
-                    -1
+                val batt = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val temp = (batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
+                val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pm.currentThermalStatus else -1
+                val rtt = probeRtt("1.1.1.1", 443, 900)
+                val mode = when {
+                    rootModeOn -> "ROOT"
+                    shizukuModeOn && binderAlive() -> "SHIZUKU"
+                    else -> "NORMAL"
                 }
-
-                val pingMs = measurePingMs("1.1.1.1", 443, 1000)
-                val binderLive = isShizukuBinderReady()
-                val modeLabel = when {
-                    rootEnabled -> "ROOT (uid=0)"
-                    shizukuEnabled && binderLive -> "Shizuku (ACTIVE)"
-                    binderLive -> "Shizuku (READY)"
-                    else -> "Standard"
-                }
-
-                val summary = "Mode: $modeLabel | Hz: ${displayHz}Hz\n" +
-                    "RAM: ${usedMb}/${totalMb} MB | Temp: ${tempC}°C\n" +
-                    "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}\n" +
-                    "$rootStatusLabel"
-
-                mainHandler.post {
-                    if (telemetryActive.get()) {
-                        telemetryView?.text = summary
-                    }
-                }
-
+                val text = "Mode: $mode | ${hz}Hz\nRAM: $usedMb/$totalMb MB | Temp: ${temp}C\nThermal: $thermal | RTT: ${rtt?.let { "${it}ms" } ?: "N/A"}\n$rootStateText"
+                uiHandler.post { if (pollActive.get()) statsView?.text = text }
                 try {
                     Thread.sleep(1500L)
                 } catch (_: InterruptedException) {
                     break
                 }
             }
-        }.start()
+        }
     }
 
-    private fun stopTelemetryLoop() {
-        telemetryActive.set(false)
-        mainHandler.removeCallbacksAndMessages(null)
-    }
-
-    private fun measurePingMs(host: String, port: Int, timeoutMs: Int): Long? = runCatching {
-        val start = System.nanoTime()
+    private fun probeRtt(host: String, port: Int, timeoutMs: Int): Long? = runCatching {
+        val t0 = System.nanoTime()
         Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
-        (System.nanoTime() - start) / 1_000_000
+        (System.nanoTime() - t0) / 1_000_000
     }.getOrNull()
 
-    private fun launchPackage(packageName: String) {
-        if (shizukuEnabled && isShizukuBinderReady() && hasShizukuPermission()) {
-            Thread {
-                val cmdResult = runShizukuShell("monkey -p $packageName -c android.intent.category.LAUNCHER 1")
-                mainHandler.post {
-                    if (cmdResult != null) {
-                        Toast.makeText(this, "Launched via Shizuku", Toast.LENGTH_SHORT).show()
-                    } else {
-                        launchViaIntentFallback(packageName)
-                    }
-       
+    private fun launchGame(pkg: String) {
+        if (shizukuModeOn && binderAlive() && shizukuGranted()) {
+            ioPool.execute {
+                val ok = execShizuku("monkey -p $pkg -c android.intent.category.LAUNCHER 1") != null
+                uiHandler.post { if (ok) toast("Launched via Shizuku") else launchFallback(pkg) }
+            }
+            return
+        }
+        launchFallback(pkg)
+    }
+
+    private fun launchFallback(pkg: String) {
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { startActivity(intent) }
+            return
+        }
+        runCatching {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    private fun addActionRow(parent: LinearLayout, label: String, onTap: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(14), px(13), px(10), px(13))
+            background = cardDrawable(slate, 12, accentCyan)
+            isClickable = true
+            setOnClickListener { onTap() }
+        }.also { row ->
+            parent.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = px(8) }
+            )
+        }
+
+    override fun onDestroy() {
+        pollActive.set(false)
+        unbindShizukuEvents()
+        dismissPanel()
+        ioPool.shutdownNow()
+        bubbleView?.let { if (it.isAttachedToWindow) wm.removeView(it) }
+        bubbleView = null
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
