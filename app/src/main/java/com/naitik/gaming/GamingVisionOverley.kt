@@ -1,400 +1,360 @@
 package com.naitik.gaming
 
-import android.app.Activity
+import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import kotlin.math.abs
+import android.widget.LinearLayout
+import android.widget.TextView
 import kotlin.math.hypot
+import kotlin.math.min
 
-/**
- * One MediaProjection capture feeds three features:
- *  - xray: colour-matrix post-process of the frame
- *  - esp : colour-blob detection -> boxes
- *  - head lock: nearest target -> input swipe toward the head point
- */
-class GamingVisionOverlay : Service() {
+class GamingVisionOverley : Service() {
 
     companion object {
-        @Volatile var running = false
-        private const val CAPTURE_SCALE = 0.5f
-        private const val ANALYZE_WIDTH = 240
-        private const val MAX_TARGETS = 14
-        private const val CELL = 4
-        private const val CHANNEL = "naitikx_vision"
+        private const val CHANNEL_ID = "gaming_vision"
+        private const val NOTIF_ID = 0x5E5
+
+        fun start(ctx: Context) {
+            val i = Intent(ctx, GamingVisionOverley::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
+            else ctx.startService(i)
+        }
+
+        fun stop(ctx: Context) {
+            ctx.stopService(Intent(ctx, GamingVisionOverley::class.java))
+        }
     }
 
     private lateinit var wm: WindowManager
-    private lateinit var settings: GamingSettings
-    private val main = Handler(Looper.getMainLooper())
-    private var thread: HandlerThread? = null
-    private var bg: Handler? = null
+    private val density get() = resources.displayMetrics.density
 
-    private var projection: MediaProjection? = null
-    private var reader: ImageReader? = null
-    private var display: VirtualDisplay? = null
-    private var view: VisionView? = null
-    private var mode = GamingShell.Mode.NONE
+    private var espView: EspView? = null
+    private var panelView: LinearLayout? = null
+    private var panelParams: WindowManager.LayoutParams? = null
 
-    private var lastAnalyze = 0L
-    private var lastSwipe = 0L
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        settings = GamingSettings(this)
-        startForegroundSafe()
-        thread = HandlerThread("naitikx-vision").also { it.start() }
-        bg = Handler(thread!!.looper)
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        createChannel()
+        startForeground(NOTIF_ID, buildNotification())
+        GameReader.start()
+        addEsp()
+        addPanel()
     }
 
-    private fun startForegroundSafe() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "NaitikX Vision", NotificationManager.IMPORTANCE_LOW)
-        )
-        val n = android.app.Notification.Builder(this, CHANNEL)
-            .setContentTitle("NaitikX Vision")
-            .setContentText("ESP / Xray / Head lock active")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(7, n)
-        }
+    override fun onDestroy() {
+        espView?.let { runCatching { wm.removeView(it) } }
+        panelView?.let { runCatching { wm.removeView(it) } }
+        espView = null
+        panelView = null
+        GameReader.stop()
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        mode = GamingShell.Mode.values()
-            .getOrElse(intent?.getIntExtra("mode", 0) ?: 0) { GamingShell.Mode.NONE }
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
 
-        if (running) return START_STICKY
-        running = true
-
-        if (settings.captureToken == null) {
-            running = false
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (!mountView()) {
-            running = false
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        startCapture()
-        return START_STICKY
-    }
-
-    private fun mountView(): Boolean {
-        val v = VisionView()
-        val lp = WindowManager.LayoutParams(
+    private fun addEsp() {
+        if (espView != null) return
+        val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
-        return runCatching { wm.addView(v, lp); view = v; true }.getOrDefault(false)
+
+        val v = EspView()
+        espView = v
+        runCatching { wm.addView(v, params) }.onFailure { espView = null }
     }
 
-    private fun startCapture() {
-        val token = settings.captureToken ?: return
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val data = runCatching { Intent.parseUri(token, 0) }.getOrNull() ?: return
-        val mp = runCatching { mpm.getMediaProjection(Activity.RESULT_OK, data) }.getOrNull() ?: return
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addPanel() {
+        if (panelView != null) return
 
-        mp.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                running = false
-                stopSelf()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = 14f * density
+                setColor(0xF0121418.toInt())
+                setStroke(dp(1), 0x33FFFFFF)
             }
-        }, main)
-        projection = mp
+        }
 
-        val dm = resources.displayMetrics
-        val capW = (dm.widthPixels * CAPTURE_SCALE).toInt().coerceAtLeast(240)
-        val capH = (dm.heightPixels * CAPTURE_SCALE).toInt().coerceAtLeast(240)
+        val title = TextView(this).apply {
+            text = "NAITIKx  HACK"
+            setTextColor(0xFF7CF7C4.toInt())
+            textSize = 12f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(0, dp(2), dp(18), dp(6))
+        }
 
-        val r = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
-        reader = r
-        r.setOnImageAvailableListener({ rd -> onFrame(rd) }, bg)
+        val rowA = toggleRow("ESP", { Config.espEnabled }) { Config.espEnabled = it; espView?.invalidate() }
+        val rowB = toggleRow("AIMBOT", { Config.aimbot }) { Config.aimbot = it }
+        val rowC = toggleRow("BOX", { Config.drawBox }) { Config.drawBox = it }
+        val rowD = toggleRow("LINE", { Config.drawLine }) { Config.drawLine = it }
+        val rowE = toggleRow("NAME", { Config.drawName }) { Config.drawName = it }
+        val rowF = toggleRow("DIST", { Config.drawDistance }) { Config.drawDistance = it }
+        val rowG = toggleRow("HEALTH", { Config.drawHealth }) { Config.drawHealth = it }
 
-        display = mp.createVirtualDisplay(
-            "naitikx-vision", capW, capH, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            r.surface, null, bg
+        val close = TextView(this).apply {
+            text = "STOP"
+            setTextColor(0xFFFF6B6B.toInt())
+            textSize = 11f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(0, dp(6), 0, dp(2))
+            setOnClickListener { stopSelf() }
+        }
+
+        panel.addView(title)
+        panel.addView(rowA); panel.addView(rowB); panel.addView(rowC)
+        panel.addView(rowD); panel.addView(rowE); panel.addView(rowF)
+        panel.addView(rowG); panel.addView(close)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(14)
+            y = dp(180)
+        }
+
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+
+        title.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX
+                    downY = e.rawY
+                    startX = params.x
+                    startY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = startX + (e.rawX - downX).toInt()
+                    params.y = startY + (e.rawY - downY).toInt()
+                    runCatching { wm.updateViewLayout(panel, params) }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        panelView = panel
+        panelParams = params
+        runCatching { wm.addView(panel, params) }.onFailure { panelView = null }
+    }
+
+    private fun toggleRow(label: String, get: () -> Boolean, set: (Boolean) -> Unit): TextView {
+        val tv = TextView(this)
+        tv.textSize = 11f
+        tv.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        tv.setPadding(0, dp(3), 0, dp(3))
+        fun render() {
+            tv.text = if (get()) "  [x] $label" else "  [ ] $label"
+            tv.setTextColor(if (get()) 0xFF7CF7C4.toInt() else 0xFF8A8F99.toInt())
+        }
+        render()
+        tv.setOnClickListener { set(!get()); render() }
+        return tv
+    }
+
+    private fun dp(v: Int): Int = (v * density).toInt()
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Game overlay", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
-    private fun onFrame(rd: ImageReader) {
-        val img = runCatching { rd.acquireLatestImage() }.getOrNull() ?: return
-        try {
-            val plane = img.planes[0]
-            val rowPx = plane.rowStride / plane.pixelStride
-            val full = Bitmap.createBitmap(rowPx, img.height, Bitmap.Config.ARGB_8888)
-            plane.buffer.rewind()
-            full.copyPixelsFromBuffer(plane.buffer)
-            val frame = if (rowPx == img.width) full
-            else Bitmap.createBitmap(full, 0, 0, img.width, img.height).also { full.recycle() }
-
-            val now = System.currentTimeMillis()
-            if (now - lastAnalyze > 66) {
-                lastAnalyze = now
-                analyze(frame)
-            }
-            main.post { view?.setFrame(frame) }
-        } catch (_: Throwable) {
-            // dropped frame
-        } finally {
-            img.close()
-        }
+    private fun buildNotification(): Notification {
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CHANNEL_ID)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        return b.setContentTitle("NAITIKx HACK")
+            .setContentText("Overlay running")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+            .build()
     }
 
-    private fun analyze(frame: Bitmap) {
-        if (!settings.espOn && !settings.headLockOn) {
-            main.post { view?.setTargets(emptyList(), null) }
-            return
+    @SuppressLint("ViewConstructor")
+    private inner class EspView : View(this) {
+
+        private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.8f * density
+            strokeCap = Paint.Cap.ROUND
         }
-
-        val aw = ANALYZE_WIDTH
-        val ah = (frame.height * aw / frame.width.toFloat()).toInt().coerceAtLeast(8)
-        val small = Bitmap.createScaledBitmap(frame, aw, ah, false)
-        val px = IntArray(aw * ah)
-        small.getPixels(px, 0, aw, 0, 0, aw, ah)
-        small.recycle()
-
-        val boxes = detect(px, aw, ah, settings.espColor, settings.espTolerance)
-        val locked = if (settings.headLockOn) nearest(boxes, aw, ah) else null
-
-        main.post {
-            view?.analysisSize = aw to ah
-            view?.setTargets(boxes, locked)
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
         }
-        if (locked != null) maybeAim(locked, aw, ah)
-    }
-
-    /** Grid flood-fill for pixels close to the target colour. */
-    private fun detect(px: IntArray, w: Int, h: Int, target: Int, tol: Int): List<Rect> {
-        val gw = w / CELL
-        val gh = h / CELL
-        if (gw < 4 || gh < 4) return emptyList()
-
-        val tr = (target shr 16) and 0xFF
-        val tg = (target shr 8) and 0xFF
-        val tb = target and 0xFF
-        val mask = BooleanArray(gw * gh)
-
-        for (gy in 0 until gh) {
-            for (gx in 0 until gw) {
-                val p = px[(gy * CELL + CELL / 2) * w + (gx * CELL + CELL / 2)]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                if (abs(r - tr) <= tol && abs(g - tg) <= tol && abs(b - tb) <= tol &&
-                    (r + g + b) / 3 > 45
-                ) {
-                    mask[gy * gw + gx] = true
-                }
-            }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = 10f * density
         }
-
-        val seen = BooleanArray(gw * gh)
-        val out = ArrayList<Rect>()
-        val queue = ArrayDeque<Int>()
-
-        for (i in mask.indices) {
-            if (!mask[i] || seen[i]) continue
-            queue.clear()
-            queue.add(i)
-            seen[i] = true
-
-            var minX = Int.MAX_VALUE
-            var minY = Int.MAX_VALUE
-            var maxX = -1
-            var maxY = -1
-            var cells = 0
-
-            while (queue.isNotEmpty() && cells < 4000) {
-                val c = queue.removeFirst()
-                cells++
-                val cx = c % gw
-                val cy = c / gw
-                if (cx < minX) minX = cx
-                if (cx > maxX) maxX = cx
-                if (cy < minY) minY = cy
-                if (cy > maxY) maxY = cy
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        val nx = cx + dx
-                        val ny = cy + dy
-                        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
-                        val ni = ny * gw + nx
-                        if (mask[ni] && !seen[ni]) {
-                            seen[ni] = true
-                            queue.add(ni)
-                        }
-                    }
-                }
-            }
-
-            val bw = maxX - minX + 1
-            val bh = maxY - minY + 1
-            if (cells >= 12 && bw >= 2 && bh >= 3 && bw <= gw / 2 && bh <= gh) {
-                out.add(Rect(minX * CELL, minY * CELL, (maxX + 1) * CELL, (maxY + 1) * CELL))
-            }
-            if (out.size >= MAX_TARGETS) break
+        private val fovPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f * density
+            color = 0x66FFFFFF
         }
-        return out
-    }
-
-    private fun nearest(boxes: List<Rect>, w: Int, h: Int): Rect? = boxes.minByOrNull { b ->
-        hypot((b.exactCenterX() - w / 2f).toDouble(), (b.exactCenterY() - h / 2f).toDouble())
-    }
-
-    private fun maybeAim(box: Rect, aw: Int, ah: Int) {
-        if (mode == GamingShell.Mode.NONE) return
-        val now = System.currentTimeMillis()
-        if (now - lastSwipe < settings.aimIntervalMs) return
-        lastSwipe = now
-
-        val dm = resources.displayMetrics
-        val sx = dm.widthPixels / aw.toFloat()
-        val sy = dm.heightPixels / ah.toFloat()
-        val headX = (box.exactCenterX() * sx).toInt()
-        val headY = ((box.top + box.height() * 0.15f) * sy).toInt()
-
-        bg?.post {
-            GamingShell.run(
-                mode,
-                "input swipe ${dm.widthPixels / 2} ${dm.heightPixels / 2} $headX $headY 120"
-            )
+        private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.4f * density
+            color = 0xCC7CF7C4.toInt()
         }
-    }
-
-    /** Draws the frame when xray is on, plus boxes and the lock ring. */
-    private inner class VisionView : View(this) {
-
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 26f
-            color = Color.WHITE
-        }
-        private var frame: Bitmap? = null
-        private var boxes: List<Rect> = emptyList()
-        private var locked: Rect? = null
-        var analysisSize: Pair<Int, Int>? = null
+        private val pad = 3f * density
+        private var lastAim = 0L
 
         init {
             setWillNotDraw(false)
         }
 
-        fun setFrame(b: Bitmap) {
-            frame?.recycle()
-            frame = b
-            invalidate()
-        }
-
-        fun setTargets(b: List<Rect>, l: Rect?) {
-            boxes = b
-            locked = l
-            invalidate()
-        }
-
         override fun onDraw(canvas: Canvas) {
-            val s = settings
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) {
+                postInvalidateOnAnimation()
+                return
+            }
 
-            if (s.xrayOn) {
-                frame?.let { bmp ->
-                    paint.colorFilter = colorFilter(s.xrayStrength)
-                    canvas.drawBitmap(bmp, null, Rect(0, 0, width, height), paint)
-                    paint.colorFilter = null
+            val list = VisionState.boxes
+            var best: TargetBox? = null
+            var bestDist = Float.MAX_VALUE
+            val fovRadius = Config.aimFov * h
+            val cx = w / 2f
+            val cy = h / 2f
+
+            if (Config.espEnabled) {
+                for (b in list) {
+                    if (!b.visible) continue
+                    val l = b.x * w
+                    val t = b.y * h
+                    val r = (b.x + b.w) * w
+                    val bo = (b.y + b.h) * h
+                    if (r - l < 2f || bo - t < 2f) continue
+
+                    val rect = RectF(l, t, r, bo)
+                    boxPaint.color = b.color
+                    if (Config.drawBox) drawCorners(canvas, rect, boxPaint)
+
+                    if (Config.drawLine) {
+                        linePaint.color = alpha(b.color, 0x66)
+                        canvas.drawLine(rect.centerX(), rect.bottom, cx, h, linePaint)
+                    }
+
+                    if (Config.drawHealth && b.health < 100) {
+                        val barW = 2.5f * density
+                        fillPaint.color = 0xAA000000.toInt()
+                        canvas.drawRect(rect.left - barW - pad, rect.top, rect.left - pad, rect.bottom, fillPaint)
+                        fillPaint.color = b.color
+                        val filled = rect.bottom - (rect.bottom - rect.top) * (b.health / 100f)
+                        canvas.drawRect(rect.left - barW - pad, filled, rect.left - pad, rect.bottom, fillPaint)
+                    }
+
+                    if (Config.drawName || Config.drawDistance) {
+                        val label = buildString {
+                            if (Config.drawName) append(b.label)
+                            if (Config.drawDistance) {
+                                if (isNotEmpty()) append("  ")
+                                append(b.distance.toInt()).append('m')
+                            }
+                        }
+                        drawLabel(canvas, label, rect.left, rect.top - pad, b.color)
+                    }
+
+                    val d = hypot((b.aimX * w) - cx, (b.aimY * h) - cy)
+                    if (d < fovRadius && d < bestDist) {
+                        bestDist = d
+                        best = b
+                    }
                 }
             }
 
-            if (!s.espOn && !s.headLockOn) return
-            val ana = analysisSize ?: return
-            val kx = width / ana.first.toFloat()
-            val ky = height / ana.second.toFloat()
+            if (Config.aimbot) {
+                canvas.drawCircle(cx, cy, fovRadius, fovPaint)
+                canvas.drawLine(cx - 8f * density, cy, cx + 8f * density, cy, crossPaint)
+                canvas.drawLine(cx, cy - 8f * density, cx, cy + 8f * density, crossPaint)
 
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 4f
-            paint.color = s.espColor
-
-            for (b in boxes) {
-                canvas.drawRect(b.left * kx, b.top * ky, b.right * kx, b.bottom * ky, paint)
+                val target = best
+                val now = SystemClock.uptimeMillis()
+                if (target != null && Config.rootOk && now - lastAim > Config.aimDelayMs) {
+                    lastAim = now
+                    RootShell.swipe(
+                        cx.toInt(), cy.toInt(),
+                        (target.aimX * w).toInt(), (target.aimY * h).toInt(),
+                        55
+                    )
+                }
             }
 
-            locked?.let { b ->
-                paint.color = Color.RED
-                paint.strokeWidth = 5f
-                val cx = b.exactCenterX() * kx
-                val cy = (b.top + b.height() * 0.15f) * ky
-                canvas.drawCircle(cx, cy, 34f, paint)
-                canvas.drawLine(cx - 50, cy, cx - 14, cy, paint)
-                canvas.drawLine(cx + 14, cy, cx + 50, cy, paint)
-            }
-
-            label.text = "TGT ${boxes.size}" + if (s.headLockOn) " | LOCK" else ""
-            canvas.drawText(label.text, 30f, 60f, label)
+            postInvalidateOnAnimation()
         }
 
-        private fun colorFilter(strength: Int): ColorMatrixColorFilter {
-            val sat = 1f + strength / 40f
-            val con = 1f + strength / 100f
-            val m = ColorMatrix()
-            m.setSaturation(sat)
-            val c = ColorMatrix(
-                floatArrayOf(
-                    con, 0f, 0f, 0f, -(128f * (con - 1f)),
-                    0f, con, 0f, 0f, -(128f * (con - 1f)),
-                    0f, 0f, con, 0f, -(128f * (con - 1f)),
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-            m.postConcat(c)
-            return ColorMatrixColorFilter(m)
+        private fun drawCorners(canvas: Canvas, r: RectF, p: Paint) {
+            val len = min(r.width(), r.height()) * 0.28f
+            canvas.drawLine(r.left, r.top, r.left + len, r.top, p)
+            canvas.drawLine(r.left, r.top, r.left, r.top + len, p)
+            canvas.drawLine(r.right, r.top, r.right - len, r.top, p)
+            canvas.drawLine(r.right, r.top, r.right, r.top + len, p)
+            canvas.drawLine(r.left, r.bottom, r.left + len, r.bottom, p)
+            canvas.drawLine(r.left, r.bottom, r.left, r.bottom - len, p)
+            canvas.drawLine(r.right, r.bottom, r.right - len, r.bottom, p)
+            canvas.drawLine(r.right, r.bottom, r.right, r.bottom - len, p)
         }
+
+        private fun drawLabel(canvas: Canvas, text: String, x: Float, baseY: Float, color: Int) {
+            textPaint.color = color
+            val tw = textPaint.measureText(text)
+            fillPaint.color = 0xCC000000.toInt()
+            canvas.drawRect(x, baseY - textPaint.textSize, x + tw + pad * 2f, baseY + pad, fillPaint)
+            canvas.drawText(text, x + pad, baseY, textPaint)
+        }
+
+        private fun alpha(color: Int, a: Int): Int =
+            Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
     }
-
-    override fun onDestroy() {
-        running = false
-        main.post {
-            view?.let { if (it.isAttachedToWindow) wm.removeView(it) }
-            view = null
-        }
-        display?.release()
-        reader?.close()
-        projection?.stop()
-        thread?.quitSafely()
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
 }
