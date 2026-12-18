@@ -228,16 +228,26 @@ class FloatingPanelService : Service() {
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        val actions = listOf(
-            "Launch Free Fire MAX" to { dismissPanel(); launchGame("com.dts.freefiremax") },
-            "Launch Minecraft" to { dismissPanel(); launchGame("com.mojang.minecraftpe") },
+        val actions: List<Pair<String, () -> Unit>> = listOf(
+            "Launch Free Fire MAX" to {
+                dismissPanel()
+                launchGame("com.dts.freefiremax")
+            },
+            "Launch Minecraft" to {
+                dismissPanel()
+                launchGame("com.mojang.minecraftpe")
+            },
             "Gaming Dashboard" to {
                 dismissPanel()
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             },
             (if (timerActive) "Stop Gaming Timer" else "Start Gaming Timer") to {
                 val svc = Intent(this, GamingTimerOverlay::class.java)
-                if (timerActive) stopService(svc) else startService(svc)
+                if (timerActive) {
+                    stopService(svc)
+                } else {
+                    startService(svc)
+                }
                 timerActive = !timerActive
                 dismissPanel()
             },
@@ -252,14 +262,20 @@ class FloatingPanelService : Service() {
                 }
                 dismissPanel()
             },
-            "Touch Settings" to { dismissPanel(); GamingTouchSettings(this).openDeveloperSettings() },
+            "Touch Settings" to {
+                dismissPanel()
+                GamingTouchSettings(this).openDeveloperSettings()
+            },
             "Display Settings" to {
                 dismissPanel()
                 runCatching {
                     startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             },
-            "Do Not Disturb" to { dismissPanel(); GamingDND(this).openDNDSettings() }
+            "Do Not Disturb" to {
+                dismissPanel()
+                GamingDND(this).openDNDSettings()
+            }
         )
 
         rootChip = addActionRow(list, rootChipText()) { toggleRoot() }
