@@ -37,6 +37,8 @@ class FloatingPanelService : Service() {
     private var floatingView: TextView? = null
     private var menuView: LinearLayout? = null
     private var telemetryView: TextView? = null
+    private var shizukuButtonView: TextView? = null
+    private var rootButtonView: TextView? = null
     private lateinit var bubbleParams: WindowManager.LayoutParams
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -146,6 +148,8 @@ class FloatingPanelService : Service() {
     private fun closeMenu() {
         stopTelemetryLoop()
         telemetryView = null
+        shizukuButtonView = null
+        rootButtonView = null
 
         menuView?.let {
             if (it.isAttachedToWindow) {
@@ -157,6 +161,7 @@ class FloatingPanelService : Service() {
 
     private fun showMenu() {
         if (!Settings.canDrawOverlays(this)) return
+        if (menuView != null) closeMenu()
 
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -205,20 +210,12 @@ class FloatingPanelService : Service() {
             launchPackage("com.mojang.minecraftpe")
         }
 
-        addMenuButton(
-            scrollContainer,
-            if (rootEnabled) "🔓  Root Mode: ON" else "🔒  Root Mode: Check / ON"
-        ) {
+        rootButtonView = addMenuButton(scrollContainer, rootButtonLabel()) {
             toggleRootMode()
         }
 
-        addMenuButton(
-            scrollContainer,
-            if (shizukuEnabled) "🛡  Shizuku Mode: ON" else "🛡  Shizuku Mode: OFF"
-        ) {
-            shizukuEnabled = !shizukuEnabled
-            closeMenu()
-            showMenu()
+        shizukuButtonView = addMenuButton(scrollContainer, shizukuButtonLabel()) {
+            toggleShizukuMode()
         }
 
         addMenuButton(scrollContainer, "🎮  Gaming Dashboard") {
@@ -310,13 +307,61 @@ class FloatingPanelService : Service() {
         startTelemetryLoop()
     }
 
+    private fun rootButtonLabel(): String =
+        if (rootEnabled) "🔓  Root Mode: ON" else "🔒  Root Mode: OFF"
+
+    private fun shizukuButtonLabel(): String =
+        if (shizukuEnabled) "🛡  Shizuku Mode: ON" else "🛡  Shizuku Mode: OFF"
+
+    private fun refreshModeButtons() {
+        rootButtonView?.text = rootButtonLabel()
+        shizukuButtonView?.text = shizukuButtonLabel()
+    }
+
+    private fun toggleShizukuMode() {
+        if (shizukuEnabled) {
+            shizukuEnabled = false
+            refreshModeButtons()
+            Toast.makeText(this, "Shizuku Mode OFF", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val available = isShizukuServiceAvailable()
+        if (!available) {
+            shizukuEnabled = false
+            refreshModeButtons()
+            Toast.makeText(
+                this,
+                "Shizuku service active nahi hai (SDK/binder missing). OFF hi rahega.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        shizukuEnabled = true
+        rootEnabled = false
+        refreshModeButtons()
+        Toast.makeText(this, "Shizuku Mode ON", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun isShizukuServiceAvailable(): Boolean {
+        return try {
+            val clazz = Class.forName("rikka.shizuku.Shizuku")
+            val ping = clazz.getMethod("pingBinder").invoke(null) as? Boolean ?: false
+            if (!ping) return false
+            val perm = clazz.getMethod("checkSelfPermission").invoke(null) as? Int ?: -1
+            perm == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun toggleRootMode() {
         if (rootEnabled) {
             rootEnabled = false
             rootStatusLabel = "Root: OFF"
-            Toast.makeText(this, "Root Mode turned OFF", Toast.LENGTH_SHORT).show()
-            closeMenu()
-            showMenu()
+            refreshModeButtons()
+            Toast.makeText(this, "Root Mode OFF", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -329,6 +374,7 @@ class FloatingPanelService : Service() {
             mainHandler.post {
                 if (hasRoot) {
                     rootEnabled = true
+                    shizukuEnabled = false
                     rootStatusLabel = "Root: GRANTED"
                     Toast.makeText(this, "Root access granted (uid=0)", Toast.LENGTH_SHORT).show()
                 } else {
@@ -340,8 +386,7 @@ class FloatingPanelService : Service() {
                         Toast.LENGTH_LONG
                     ).show()
                 }
-                closeMenu()
-                showMenu()
+                refreshModeButtons()
             }
         }.start()
     }
@@ -382,7 +427,7 @@ class FloatingPanelService : Service() {
                 val pingMs = measurePingMs("1.1.1.1", 443, 1000)
                 val modeLabel = when {
                     rootEnabled -> "ROOT (uid=0)"
-                    shizukuEnabled -> "Shizuku (fallback)"
+                    shizukuEnabled -> "Shizuku (ACTIVE)"
                     else -> "Standard"
                 }
 
@@ -449,7 +494,7 @@ class FloatingPanelService : Service() {
         }
     }
 
-    private fun addMenuButton(menu: LinearLayout, label: String, action: () -> Unit) {
+    private fun addMenuButton(menu: LinearLayout, label: String, action: () -> Unit): TextView {
         val button = TextView(this).apply {
             text = label
             textSize = 15f
@@ -468,6 +513,7 @@ class FloatingPanelService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(9) }
         )
+        return button
     }
 
     override fun onDestroy() {
