@@ -23,6 +23,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,6 +45,8 @@ class FloatingPanelService : Service() {
     private var timerRunning = false
     private var crosshairRunning = false
     private var shizukuEnabled = false
+    private var rootEnabled = false
+    private var rootStatusLabel = "Root: UNCHECKED"
 
     private val blue = Color.rgb(0, 145, 255)
     private val dark = Color.rgb(12, 16, 29)
@@ -161,7 +165,6 @@ class FloatingPanelService : Service() {
             elevation = dp(12).toFloat()
         }
 
-        // Fixed Header
         val heading = TextView(this).apply {
             text = "👑 NAITIKX LAUNCHER"
             textSize = 19f
@@ -172,7 +175,6 @@ class FloatingPanelService : Service() {
         }
         menu.addView(heading)
 
-        // Fixed Telemetry Box
         val telemetryBox = TextView(this).apply {
             text = "Telemetry: loading..."
             textSize = 12f
@@ -189,7 +191,6 @@ class FloatingPanelService : Service() {
         )
         telemetryView = telemetryBox
 
-        // Slidable (Scrollable) Buttons Area
         val scrollContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -202,6 +203,13 @@ class FloatingPanelService : Service() {
         addMenuButton(scrollContainer, "🧱  Launch Minecraft") {
             closeMenu()
             launchPackage("com.mojang.minecraftpe")
+        }
+
+        addMenuButton(
+            scrollContainer,
+            if (rootEnabled) "🔓  Root Mode: ON" else "🔒  Root Mode: Check / ON"
+        ) {
+            toggleRootMode()
         }
 
         addMenuButton(
@@ -283,7 +291,6 @@ class FloatingPanelService : Service() {
             ).apply { bottomMargin = dp(10) }
         )
 
-        // Fixed Close Button at Bottom
         addMenuButton(menu, "✕  Close Menu") {
             closeMenu()
         }
@@ -302,6 +309,51 @@ class FloatingPanelService : Service() {
         windowManager.addView(menu, params)
         startTelemetryLoop()
     }
+
+    private fun toggleRootMode() {
+        if (rootEnabled) {
+            rootEnabled = false
+            rootStatusLabel = "Root: OFF"
+            Toast.makeText(this, "Root Mode turned OFF", Toast.LENGTH_SHORT).show()
+            closeMenu()
+            showMenu()
+            return
+        }
+
+        Toast.makeText(this, "Checking su root access...", Toast.LENGTH_SHORT).show()
+
+        Thread {
+            val result = runRootCommand("id")
+            val hasRoot = result?.contains("uid=0") == true
+
+            mainHandler.post {
+                if (hasRoot) {
+                    rootEnabled = true
+                    rootStatusLabel = "Root: GRANTED"
+                    Toast.makeText(this, "Root access granted (uid=0)", Toast.LENGTH_SHORT).show()
+                } else {
+                    rootEnabled = false
+                    rootStatusLabel = "Root: DENIED/NONE"
+                    Toast.makeText(
+                        this,
+                        "Phone rooted nahi hai ya Magisk/KernelSU ne deny kiya.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                closeMenu()
+                showMenu()
+            }
+        }.start()
+    }
+
+    private fun runRootCommand(command: String): String? = runCatching {
+        val process = ProcessBuilder("su", "-c", command)
+            .redirectErrorStream(true)
+            .start()
+        val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
+        val exitCode = process.waitFor()
+        if (exitCode == 0) output.trim() else null
+    }.getOrNull()
 
     private fun startTelemetryLoop() {
         stopTelemetryLoop()
@@ -328,11 +380,16 @@ class FloatingPanelService : Service() {
                 }
 
                 val pingMs = measurePingMs("1.1.1.1", 443, 1000)
-                val modeLabel = if (shizukuEnabled) "Shizuku (fallback)" else "Standard"
+                val modeLabel = when {
+                    rootEnabled -> "ROOT (uid=0)"
+                    shizukuEnabled -> "Shizuku (fallback)"
+                    else -> "Standard"
+                }
 
                 val summary = "Mode: $modeLabel | Hz: ${displayHz}Hz\n" +
                     "RAM: ${usedMb}/${totalMb} MB | Temp: ${tempC}°C\n" +
-                    "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}"
+                    "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}\n" +
+                    "$rootStatusLabel"
 
                 mainHandler.post {
                     if (telemetryActive.get()) {
