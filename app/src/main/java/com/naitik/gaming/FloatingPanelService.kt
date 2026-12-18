@@ -10,7 +10,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
@@ -18,17 +20,9 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class FloatingPanelService : Service() {
@@ -40,8 +34,8 @@ class FloatingPanelService : Service() {
     private var telemetryView: TextView? = null
     private lateinit var bubbleParams: WindowManager.LayoutParams
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var telemetryJob: Job? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val telemetryActive = AtomicBoolean(false)
 
     private var timerRunning = false
     private var crosshairRunning = false
@@ -143,8 +137,7 @@ class FloatingPanelService : Service() {
     }
 
     private fun closeMenu() {
-        telemetryJob?.cancel()
-        telemetryJob = null
+        stopTelemetryLoop()
         telemetryView = null
 
         menuView?.let {
@@ -286,38 +279,54 @@ class FloatingPanelService : Service() {
     }
 
     private fun startTelemetryLoop() {
-        telemetryJob?.cancel()
-        telemetryJob = serviceScope.launch {
+        stopTelemetryLoop()
+        telemetryActive.set(true)
+
+        Thread {
             val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
             val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
             val displayHz = windowManager.defaultDisplay?.refreshRate?.toInt() ?: 60
 
-            while (isActive) {
-                val summary = withContext(Dispatchers.IO) {
-                    val mem = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
-                    val usedMb = (mem.totalMem - mem.availMem) / (1024 * 1024)
-                    val totalMb = mem.totalMem / (1024 * 1024)
+            while (telemetryActive.get()) {
+                val mem = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
+                val usedMb = (mem.totalMem - mem.availMem) / (1024 * 1024)
+                val totalMb = mem.totalMem / (1024 * 1024)
 
-                    val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                    val tempC = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
+                val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val tempC = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
 
-                    val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        powerManager.currentThermalStatus
-                    } else {
-                        -1
-                    }
-
-                    val pingMs = measurePingMs("1.1.1.1", 443, 1000)
-                    val modeLabel = if (shizukuEnabled) "Shizuku (fallback)" else "Standard"
-
-                    "Mode: $modeLabel | Hz: ${displayHz}Hz\n" +
-                        "RAM: ${usedMb}/${totalMb} MB | Temp: ${tempC}°C\n" +
-                        "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}"
+                val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    powerManager.currentThermalStatus
+                } else {
+                    -1
                 }
-                telemetryView?.text = summary
-                delay(1500L)
+
+                val pingMs = measurePingMs("1.1.1.1", 443, 1000)
+                val modeLabel = if (shizukuEnabled) "Shizuku (fallback)" else "Standard"
+
+                val summary = "Mode: $modeLabel | Hz: ${displayHz}Hz\n" +
+                    "RAM: ${usedMb}/${totalMb} MB | Temp: ${tempC}°C\n" +
+                    "Thermal: $thermal | Ping: ${pingMs?.let { "${it}ms" } ?: "N/A"}"
+
+                mainHandler.post {
+                    if (telemetryActive.get()) {
+                        telemetryView?.text = summary
+                    }
+                }
+
+                try {
+                    Thread.sleep(1500L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
-        }
+        }.start()
+    }
+
+    private fun stopTelemetryLoop() {
+        telemetryActive.set(false)
+        mainHandler.removeCallbacksAndMessages(null)
     }
 
     private fun measurePingMs(host: String, port: Int, timeoutMs: Int): Long? = runCatching {
@@ -357,7 +366,6 @@ class FloatingPanelService : Service() {
 
     override fun onDestroy() {
         closeMenu()
-        serviceScope.cancel()
 
         floatingView?.let {
             if (it.isAttachedToWindow) {
