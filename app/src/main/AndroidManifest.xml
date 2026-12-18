@@ -2,26 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.INTERNET" />
-
-    <queries>
-        <package android:name="com.dts.freefiremax" />
-        <package android:name="com.mojang.minecraftpe" />
-    </queries>
 
     <application
         android:allowBackup="true"
-        android:icon="@drawable/naitikx_main_logo"
-        android:label="NaitikX Gaming"
-        android:roundIcon="@drawable/naitikx_main_logo"
+        android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/AppTheme">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -29,24 +23,13 @@
         </activity>
 
         <service
-            android:name=".FloatingPanelService"
-            android:exported="false" />
-
-        <service
-            android:name=".GamingCrosshair"
-            android:exported="false" />
-
-        <service
-            android:name=".GamingTimerOverlay"
-            android:exported="false" />
-
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:enabled="true"
-            android:exported="true"
-            android:multiprocess="false"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+            android:name=".GamingVisionOverley"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Screen overlay HUD for games" />
+        </service>
 
     </application>
 </manifest>
