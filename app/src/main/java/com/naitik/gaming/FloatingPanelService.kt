@@ -19,7 +19,9 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -40,7 +42,7 @@ class FloatingPanelService : Service() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private val pollActive = AtomicBoolean(false)
 
-    private var bubbleView: TextView? = null
+    private var bubbleView: View? = null
     private var panelView: LinearLayout? = null
     private var statsView: TextView? = null
     private var shizukuChip: TextView? = null
@@ -119,25 +121,31 @@ class FloatingPanelService : Service() {
         }
 
     private fun mountBubble() {
-        val view = TextView(this).apply {
-            text = "NX"
-            textSize = 20f
-            setTextColor(amber)
-            gravity = Gravity.CENTER
-            typeface = Typeface.DEFAULT_BOLD
-            background = cardDrawable(obsidian, 48, amber)
+        val sizePx = px(56)
+        val screenW = resources.displayMetrics.widthPixels
+
+        val view = ImageView(this).apply {
+            setImageResource(R.drawable.naitikx_floating_gold_nx_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(obsidian)
+                setStroke(px(2), amber)
+            }
+            clipToOutline = true
+            alpha = 0.92f
             elevation = px(8).toFloat()
         }
 
         bubbleLayoutParams = WindowManager.LayoutParams(
-            px(60),
-            px(60),
+            sizePx,
+            sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = px(16)
+            x = screenW - sizePx - px(8)
             y = px(220)
         }
 
@@ -153,6 +161,7 @@ class FloatingPanelService : Service() {
                     originY = bubbleLayoutParams.y
                     downX = ev.rawX
                     downY = ev.rawY
+                    target.alpha = 1.0f
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -162,8 +171,15 @@ class FloatingPanelService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    target.alpha = 0.92f
                     val dragged = abs(ev.rawX - downX) > px(8) || abs(ev.rawY - downY) > px(8)
-                    if (!dragged) togglePanel()
+                    if (!dragged) {
+                        togglePanel()
+                    } else {
+                        val mid = screenW / 2
+                        bubbleLayoutParams.x = if (ev.rawX < mid) px(8) else screenW - sizePx - px(8)
+                        if (target.isAttachedToWindow) wm.updateViewLayout(target, bubbleLayoutParams)
+                    }
                     true
                 }
                 else -> true
