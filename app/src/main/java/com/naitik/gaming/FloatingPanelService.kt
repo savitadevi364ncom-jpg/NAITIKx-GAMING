@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -19,7 +20,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -153,21 +156,23 @@ class FloatingPanelService : Service() {
 
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(18))
+            setPadding(dp(18), dp(18), dp(18), dp(14))
             background = background(dark, 22, blue)
             elevation = dp(12).toFloat()
         }
 
+        // Fixed Header
         val heading = TextView(this).apply {
             text = "👑 NAITIKX LAUNCHER"
             textSize = 19f
             setTextColor(gold)
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(10))
         }
         menu.addView(heading)
 
+        // Fixed Telemetry Box
         val telemetryBox = TextView(this).apply {
             text = "Telemetry: loading..."
             textSize = 12f
@@ -184,18 +189,23 @@ class FloatingPanelService : Service() {
         )
         telemetryView = telemetryBox
 
-        addMenuButton(menu, "⚡  Launch Free Fire MAX") {
+        // Slidable (Scrollable) Buttons Area
+        val scrollContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        addMenuButton(scrollContainer, "⚡  Launch Free Fire MAX") {
             closeMenu()
             launchPackage("com.dts.freefiremax")
         }
 
-        addMenuButton(menu, "🧱  Launch Minecraft") {
+        addMenuButton(scrollContainer, "🧱  Launch Minecraft") {
             closeMenu()
             launchPackage("com.mojang.minecraftpe")
         }
 
         addMenuButton(
-            menu,
+            scrollContainer,
             if (shizukuEnabled) "🛡  Shizuku Mode: ON" else "🛡  Shizuku Mode: OFF"
         ) {
             shizukuEnabled = !shizukuEnabled
@@ -203,7 +213,7 @@ class FloatingPanelService : Service() {
             showMenu()
         }
 
-        addMenuButton(menu, "🎮  Gaming Dashboard") {
+        addMenuButton(scrollContainer, "🎮  Gaming Dashboard") {
             closeMenu()
             startActivity(
                 Intent(this, MainActivity::class.java).apply {
@@ -212,7 +222,7 @@ class FloatingPanelService : Service() {
             )
         }
 
-        addMenuButton(menu, if (timerRunning) "⏱  Stop Gaming Timer" else "⏱  Gaming Timer") {
+        addMenuButton(scrollContainer, if (timerRunning) "⏱  Stop Gaming Timer" else "⏱  Gaming Timer") {
             val intent = Intent(this, GamingTimerOverlay::class.java)
             if (!timerRunning) {
                 startService(intent)
@@ -224,7 +234,7 @@ class FloatingPanelService : Service() {
             closeMenu()
         }
 
-        addMenuButton(menu, if (crosshairRunning) "🎯  Crosshair: ON" else "🎯  Crosshair: OFF") {
+        addMenuButton(scrollContainer, if (crosshairRunning) "🎯  Crosshair: ON" else "🎯  Crosshair: OFF") {
             val intent = Intent(this, GamingCrosshair::class.java)
             if (!crosshairRunning) {
                 if (Settings.canDrawOverlays(this)) {
@@ -238,12 +248,12 @@ class FloatingPanelService : Service() {
             closeMenu()
         }
 
-        addMenuButton(menu, "👆  Touch Settings") {
+        addMenuButton(scrollContainer, "👆  Touch Settings") {
             closeMenu()
             GamingTouchSettings(this).openDeveloperSettings()
         }
 
-        addMenuButton(menu, "🖥  Display Settings") {
+        addMenuButton(scrollContainer, "🖥  Display Settings") {
             closeMenu()
             runCatching {
                 startActivity(
@@ -254,11 +264,26 @@ class FloatingPanelService : Service() {
             }
         }
 
-        addMenuButton(menu, "🔕  Do Not Disturb") {
+        addMenuButton(scrollContainer, "🔕  Do Not Disturb") {
             closeMenu()
             GamingDND(this).openDNDSettings()
         }
 
+        val scrollView = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(scrollContainer)
+        }
+
+        val maxScrollHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt()
+        menu.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                maxScrollHeight
+            ).apply { bottomMargin = dp(10) }
+        )
+
+        // Fixed Close Button at Bottom
         addMenuButton(menu, "✕  Close Menu") {
             closeMenu()
         }
@@ -339,7 +364,31 @@ class FloatingPanelService : Service() {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         if (launchIntent != null) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(launchIntent)
+            try {
+                startActivity(launchIntent)
+                return
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Android blocked launching from overlay. Open from Dashboard.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+        }
+
+        Toast.makeText(
+            this,
+            "Game not found ($packageName). Opening Play Store...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        runCatching {
+            val marketIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("market://details?id=$packageName")
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            startActivity(marketIntent)
         }
     }
 
