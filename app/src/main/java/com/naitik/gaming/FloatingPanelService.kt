@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Service
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -29,6 +30,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import rikka.shizuku.Shizuku
 
 class FloatingPanelService : Service() {
 
@@ -47,8 +49,42 @@ class FloatingPanelService : Service() {
     private var timerRunning = false
     private var crosshairRunning = false
     private var shizukuEnabled = false
+    private var shizukuBinderReady = false
     private var rootEnabled = false
     private var rootStatusLabel = "Root: UNCHECKED"
+
+    private val shizukuRequestCode = 1001
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        shizukuBinderReady = true
+        mainHandler.post {
+            syncShizukuState(showToast = false)
+        }
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        shizukuBinderReady = false
+        shizukuEnabled = false
+        mainHandler.post {
+            refreshModeButtons()
+            Toast.makeText(this, "Shizuku service stop ho gayi.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == shizukuRequestCode) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                shizukuEnabled = true
+                rootEnabled = false
+                refreshModeButtons()
+                Toast.makeText(this, "Shizuku permission granted! Mode ON.", Toast.LENGTH_SHORT).show()
+            } else {
+                shizukuEnabled = false
+                refreshModeButtons()
+                Toast.makeText(this, "Shizuku permission denied.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     private val blue = Color.rgb(0, 145, 255)
     private val dark = Color.rgb(12, 16, 29)
@@ -59,8 +95,27 @@ class FloatingPanelService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
+        registerShizukuListeners()
+        syncShizukuState(showToast = false)
+
         if (Settings.canDrawOverlays(this)) {
             createFloatingButton()
+        }
+    }
+
+    private fun registerShizukuListeners() {
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        }
+    }
+
+    private fun unregisterShizukuListeners() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
         }
     }
 
@@ -310,12 +365,35 @@ class FloatingPanelService : Service() {
     private fun rootButtonLabel(): String =
         if (rootEnabled) "🔓  Root Mode: ON" else "🔒  Root Mode: OFF"
 
-    private fun shizukuButtonLabel(): String =
-        if (shizukuEnabled) "🛡  Shizuku Mode: ON" else "🛡  Shizuku Mode: OFF"
+    private fun shizukuButtonLabel(): String = when {
+        shizukuEnabled -> "🛡  Shizuku Mode: ON"
+        isShizukuBinderReady() -> "🛡  Shizuku: Ready (OFF)"
+        else -> "🛡  Shizuku: No Binder"
+    }
 
     private fun refreshModeButtons() {
         rootButtonView?.text = rootButtonLabel()
         shizukuButtonView?.text = shizukuButtonLabel()
+    }
+
+    private fun isShizukuBinderReady(): Boolean = runCatching {
+        Shizuku.pingBinder()
+    }.getOrDefault(false)
+
+    private fun hasShizukuPermission(): Boolean = runCatching {
+        if (Shizuku.isPreV11()) true
+        else Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    private fun syncShizukuState(showToast: Boolean) {
+        shizukuBinderReady = isShizukuBinderReady()
+        if (!shizukuBinderReady) {
+            shizukuEnabled = false
+        }
+        refreshModeButtons()
+        if (showToast && shizukuBinderReady) {
+            Toast.makeText(this, "Shizuku binder connected!", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun toggleShizukuMode() {
@@ -326,34 +404,65 @@ class FloatingPanelService : Service() {
             return
         }
 
-        val available = isShizukuServiceAvailable()
-        if (!available) {
+        if (!isShizukuBinderReady()) {
             shizukuEnabled = false
             refreshModeButtons()
             Toast.makeText(
                 this,
-                "Shizuku service active nahi hai (SDK/binder missing). OFF hi rahega.",
+                "Shizuku app/service running nahi hai. Wireless ADB se start karo.",
                 Toast.LENGTH_LONG
             ).show()
+            return
+        }
+
+        if (!hasShizukuPermission()) {
+            runCatching {
+                Shizuku.requestPermission(shizukuRequestCode)
+            }.onFailure {
+                Toast.makeText(this, "Shizuku permission prompt open nahi ho saka.", Toast.LENGTH_SHORT).show()
+            }
             return
         }
 
         shizukuEnabled = true
         rootEnabled = false
         refreshModeButtons()
-        Toast.makeText(this, "Shizuku Mode ON", Toast.LENGTH_SHORT).show()
+        applyShizukuGamingCheck()
+        Toast.makeText(this, "Shizuku Mode ON (ADB ready)", Toast.LENGTH_SHORT).show()
     }
 
-    private fun isShizukuServiceAvailable(): Boolean {
-        return try {
-            val clazz = Class.forName("rikka.shizuku.Shizuku")
-            val ping = clazz.getMethod("pingBinder").invoke(null) as? Boolean ?: false
-            if (!ping) return false
-            val perm = clazz.getMethod("checkSelfPermission").invoke(null) as? Int ?: -1
-            perm == 0
-        } catch (_: Throwable) {
-            false
-        }
+    private fun applyShizukuGamingCheck() {
+        Thread {
+            val output = runShizukuShell("cmd activity get-current-user || dumpsys activity activities | head -n 1")
+            mainHandler.post {
+                if (output != null) {
+                    Toast.makeText(this, "Shizuku ADB OK: ${output.take(40)}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun runShizukuShell(command: String): String? {
+        if (!shizukuEnabled || !isShizukuBinderReady() || !hasShizukuPermission()) return null
+        return runCatching {
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            method.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val process = method.invoke(
+                null,
+                arrayOf("sh", "-c", command),
+                null,
+                null
+            ) as Process
+            val text = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
+            val code = process.waitFor()
+            if (code == 0) text.trim() else null
+        }.getOrNull()
     }
 
     private fun toggleRootMode() {
@@ -425,9 +534,11 @@ class FloatingPanelService : Service() {
                 }
 
                 val pingMs = measurePingMs("1.1.1.1", 443, 1000)
+                val binderLive = isShizukuBinderReady()
                 val modeLabel = when {
                     rootEnabled -> "ROOT (uid=0)"
-                    shizukuEnabled -> "Shizuku (ACTIVE)"
+                    shizukuEnabled && binderLive -> "Shizuku (ACTIVE)"
+                    binderLive -> "Shizuku (READY)"
                     else -> "Standard"
                 }
 
@@ -463,70 +574,13 @@ class FloatingPanelService : Service() {
     }.getOrNull()
 
     private fun launchPackage(packageName: String) {
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-        if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try {
-                startActivity(launchIntent)
-                return
-            } catch (_: Exception) {
-                Toast.makeText(
-                    this,
-                    "Android blocked launching from overlay. Open from Dashboard.",
-                    Toast.LENGTH_SHORT
-                ).show()
-                return
-            }
-        }
-
-        Toast.makeText(
-            this,
-            "Game not found ($packageName). Opening Play Store...",
-            Toast.LENGTH_SHORT
-        ).show()
-
-        runCatching {
-            val marketIntent = Intent(
-                Intent.ACTION_VIEW,
-                Uri.parse("market://details?id=$packageName")
-            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            startActivity(marketIntent)
-        }
-    }
-
-    private fun addMenuButton(menu: LinearLayout, label: String, action: () -> Unit): TextView {
-        val button = TextView(this).apply {
-            text = label
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(14), dp(10), dp(14))
-            background = background(cardBg, 12, blue)
-            isClickable = true
-            setOnClickListener { action() }
-        }
-
-        menu.addView(
-            button,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(9) }
-        )
-        return button
-    }
-
-    override fun onDestroy() {
-        closeMenu()
-
-        floatingView?.let {
-            if (it.isAttachedToWindow) {
-                windowManager.removeView(it)
-            }
-        }
-        floatingView = null
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-}
+        if (shizukuEnabled && isShizukuBinderReady() && hasShizukuPermission()) {
+            Thread {
+                val cmdResult = runShizukuShell("monkey -p $packageName -c android.intent.category.LAUNCHER 1")
+                mainHandler.post {
+                    if (cmdResult != null) {
+                        Toast.makeText(this, "Launched via Shizuku", Toast.LENGTH_SHORT).show()
+                    } else {
+                        launchViaIntentFallback(packageName)
+                    }
+       
